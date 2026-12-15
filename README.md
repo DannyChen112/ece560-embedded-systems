@@ -14,6 +14,4 @@ Selected projects from ECE 560, written in C for an ARM Cortex-M0+ (NXP FRDM-KL2
 - P2 and the Final Project were built on a base project provided by the instructor (LCD, touchscreen, DMA, I2C, accelerometer and the PID control loop). That base code is **not** included. For these two projects the repository holds only my changes, as a unified diff against the base (`changes-vs-base.patch`), plus measurement figures.
 - Course handouts, slides, solutions and exam material are not included.
 
-P2 and the Final Project were team projects with Shronik Arora. The code shown here is my own work.
-
 This is coursework published as a portfolio. If you are taking this course, please follow your instructor's collaboration policy.
