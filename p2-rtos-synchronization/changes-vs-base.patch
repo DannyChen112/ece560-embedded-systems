@@ -1,0 +1,171 @@
+--- a/Include/config.h
++++ b/Include/config.h
+@@ -14,6 +14,9 @@
+ #define USE_ADC_SERVER 				(1)
+ #define USE_LCD_MUTEX_LEVEL  	(1) // Change to 2, 3 as you try out different mutex levels within the threads
+ 
++// Scope waveform synchronization: 1 = RTOS event flags, 0 = state machine
++#define SCOPE_SYNC_WITH_RTOS 	(1)
++
+ 
+ 
+ // LCD and Graphics Optimizations
+--- a/Source/control.c
++++ b/Source/control.c
+@@ -29,6 +29,9 @@
+ int32_t pGain_8 = PGAIN_8; // proportional gain numerator scaled by 2^8
+ 
+ volatile SCOPE_STATE_E g_scope_state = Armed; 
++#if SCOPE_SYNC_WITH_RTOS
++osEventFlagsId_t g_scope_flags; // Created in Create_OS_Objects
++#endif
+ volatile __ALIGNED(256) uint16_t g_set_sample[SAM_BUF_SIZE];
+ volatile __ALIGNED(256) uint16_t g_meas_sample[SAM_BUF_SIZE];
+ 
+@@ -109,14 +112,64 @@
+ 	res = 2*ADC0->R[0]; // 2 = Compensation factor for sampling just before trough
+ 	g_measured_current_mA = (res*1500)>>16; // Overflow errors with V_REF_MV*MA_SCALING_FACTOR)/(ADC_FULL_SCALE*R_SENSE)
+ 
+-	// Save samples to buffer for scope display
++#if SCOPE_SYNC_WITH_RTOS
++	// The ISR and the thread communicate only through event flags.
++	// This variable is private to the ISR and records its own progress.
++	static enum {Wait_Buffer, Wait_Trigger, Filling} isr_step = Wait_Buffer;
++
++	// Wait_Buffer: poll for the FREE flag. An ISR must not block, so timeout = 0.
++	// A successful wait clears the flag, so isr_step remembers that the buffers are ours.
++	if (isr_step == Wait_Buffer) {
++		uint32_t flags = osEventFlagsWait(g_scope_flags, SCOPE_FLAG_FREE, osFlagsWaitAny, 0);
++		// Error codes are also non-zero, so test the error bit
++		// (flag not set yet, or the object has not been created yet)
++		if (!(flags & osFlagsError))
++			isr_step = Wait_Trigger;
++	}
++
++	// Wait_Trigger: wait for the setpoint to cross the threshold (rising edge)
++	if (isr_step == Wait_Trigger) {
++		if ((prev_set_current_mA <= threshold_mA) && (g_set_current_mA > threshold_mA)) {
++			sample_idx = 0;
++			isr_step = Filling;
++		}
++	}
++
++	// Filling: not "else if", so the trigger sample is stored at index 0 in this same call
++	if (isr_step == Filling) {
+ 	g_meas_sample[sample_idx] = res;
+ 	g_set_sample[sample_idx] = g_set_current_code;
+-	
+ 		sample_idx++; 										
+ 		if (sample_idx >= SAM_BUF_SIZE) { 
++			isr_step = Wait_Buffer;
++			osEventFlagsSet(g_scope_flags, SCOPE_FLAG_FULL); // Hand the buffers to the thread
++		}
++	}
++#else
++	// Scope state machine. The ISR advances Armed and Triggered.
++	// Thread_Draw_Waveforms advances Full and Drawing.
++
++	// State Armed: wait for the setpoint to cross the threshold (rising edge)
++	if (g_scope_state == Armed) {
++		if ((prev_set_current_mA <= threshold_mA) && (g_set_current_mA > threshold_mA)) {
+ 			sample_idx = 0;
++			g_scope_state = Triggered;
++		}
++	}
++
++	// State Triggered: fill the buffers.
++	// Not "else if", so the trigger sample is stored at index 0 in this same call.
++	if (g_scope_state == Triggered) {
++		g_meas_sample[sample_idx] = res;
++		g_set_sample[sample_idx] = g_set_current_code;
++		sample_idx++;
++		if (sample_idx >= SAM_BUF_SIZE) {
++			g_scope_state = Full; // Hand the buffers to Thread_Draw_Waveforms
+ 		}																	
++	}
++	// States Full and Drawing: the ISR does not write to the buffers
++#endif
++	// Update in every state, so edge detection always compares adjacent samples
+ 	prev_set_current_mA = g_set_current_mA;
+ 	
+ 	if (g_enable_control) {
+--- a/Source/control.h
++++ b/Source/control.h
+@@ -102,7 +102,15 @@
+ } SPidFX;
+ 
+ typedef enum {OpenLoop, BangBang, Incremental, Proportional, PID, PID_FX, MODE_COUNT} CTL_MODE_E;
+-typedef enum {Armed, Triggered, Full, Disabled} SCOPE_STATE_E;
++typedef enum {Armed, Triggered, Full, Drawing, Disabled} SCOPE_STATE_E;
++
++#if SCOPE_SYNC_WITH_RTOS
++#include <cmsis_os2.h>
++// Event flags used to hand the scope buffers between the ADC ISR and Thread_Draw_Waveforms
++#define SCOPE_FLAG_FREE (1U << 0) // Set by the thread: buffers are available (plotted)
++#define SCOPE_FLAG_FULL (1U << 1) // Set by the ISR: buffers are full of new data
++extern osEventFlagsId_t g_scope_flags;
++#endif
+ 
+ // Functions
+ void Init_Buck_HBLED(void);
+--- a/Source/threads.c
++++ b/Source/threads.c
+@@ -65,6 +65,12 @@
+ void Create_OS_Objects(void) {
+ 	LCD_Create_OS_Objects();
+ 	
++#if SCOPE_SYNC_WITH_RTOS
++	g_scope_flags = osEventFlagsNew(NULL);
++	// The buffers start out available. Without this the ISR and the thread would deadlock.
++	osEventFlagsSet(g_scope_flags, SCOPE_FLAG_FREE);
++#endif
++
+ 	t_Read_TS = osThreadNew(Thread_Read_Touchscreen, NULL, &Read_Touchscreen_attr);  
+ 	t_DW = osThreadNew(Thread_Draw_Waveforms, NULL, &Draw_Waveforms_attr);
+ 	t_DUC = osThreadNew(Thread_Draw_UI_Controls, NULL, &Update_UI_Controls_attr);
+@@ -92,18 +98,29 @@
+ }
+ 
+ void Thread_Draw_Waveforms(void * arg) {
++#if !SCOPE_SYNC_WITH_RTOS
+ 	uint32_t tick;
++#endif
+ 	
+ 	// Initialization
+-	osMutexAcquire(LCD_mutex, osWaitForever); // get LCD permission
+-	UI_Draw_Waveforms();
+-	osMutexRelease(LCD_mutex);		// relinquish LCD permission
++	// No initial draw: this thread may only draw after the scope buffers are full
++#if !SCOPE_SYNC_WITH_RTOS
+ 	tick = osKernelGetTickCount();        // retrieve the number of system ticks
++#endif
+ 	
+ 		// Regular operation
+ 	while (1) {
++#if SCOPE_SYNC_WITH_RTOS
++		// Block until the ISR has filled the buffers. LCD_mutex is not held while waiting.
++		if (osEventFlagsWait(g_scope_flags, SCOPE_FLAG_FULL, osFlagsWaitAny, osWaitForever) & osFlagsError)
++			continue;
++#else
+ 		tick += THREAD_DRAW_WAVEFORM_PERIOD_TICKS;
+ 		osDelayUntil(tick);
++		if (g_scope_state != Full)
++			continue; // Buffers not ready: check again next period, without taking LCD_mutex
++		g_scope_state = Drawing; // State Drawing: this thread now owns the buffers
++#endif
+ 		DEBUG_START(DBG_T_DRAW_WVFMS_POS);  // Show thread's work has started
+ #if USE_LCD_MUTEX_LEVEL==1
+ 			DEBUG_START(DBG_BLOCKING_LCD_POS);
+@@ -116,6 +133,12 @@
+ #if USE_LCD_MUTEX_LEVEL==1
+ 			osMutexRelease(LCD_mutex);	// relinquish LCD permission
+ #endif
++		// All samples plotted: give the buffers back to the ISR
++#if SCOPE_SYNC_WITH_RTOS
++		osEventFlagsSet(g_scope_flags, SCOPE_FLAG_FREE);
++#else
++		g_scope_state = Armed;
++#endif
+ 		DEBUG_STOP(DBG_T_DRAW_WVFMS_POS); // Show thread's work is done
+ 	}
+ }
